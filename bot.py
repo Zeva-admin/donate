@@ -26,6 +26,11 @@ from aiogram.types import (
     PreCheckoutQuery,
 )
 
+try:
+    import asyncpg
+except Exception:
+    asyncpg = None
+
 # ---------------------------------------------------------------------------
 # ЗАГРУЗКА .env (только если файл есть; на Render переменные задаются в дашборде)
 # ---------------------------------------------------------------------------
@@ -63,6 +68,7 @@ BOT_TOKEN: str = (os.environ.get("BOT_TOKEN") or "").strip()
 AUTHOR_NAME: str = (os.environ.get("AUTHOR_NAME") or "автора").strip()
 ADMIN_ID: int = int((os.environ.get("ADMIN_ID") or "0").strip() or "0")
 GOAL_STARS: int = int((os.environ.get("GOAL_STARS") or "20000").strip() or "20000")
+DATABASE_URL: str = (os.environ.get("DATABASE_URL") or "").strip()
 
 STATS_FILE = Path(__file__).parent / "stats.json"
 
@@ -76,6 +82,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 logger = logging.getLogger("donate_bot")
 
 SHUTDOWN_EVENT = asyncio.Event()
+_pg_pool: object | None = None
 
 # ---------------------------------------------------------------------------
 # ВАРИАНТЫ ПОДДЕРЖКИ — три готовых шаблона, можно менять суммы/тексты
@@ -128,7 +135,7 @@ class DonateStates(StatesGroup):
 router = Router()
 
 # ---------------------------------------------------------------------------
-# ХРАНЕНИЕ СТАТИСТИКИ (простой json-файл)
+# ХРАНЕНИЕ СТАТИСТИКИ (Supabase/Postgres + локальный fallback)
 # ---------------------------------------------------------------------------
 
 
@@ -141,8 +148,7 @@ def load_stats() -> dict:
     return {"total_stars": 0, "donations": [], "users": {}}
 
 
-def save_donation(user_id: int, username: str, amount: int) -> int:
-    """Сохраняет донат и возвращает суммарное количество звёзд пользователя."""
+def _save_donation_json(user_id: int, username: str, amount: int) -> int:
     stats = load_stats()
     stats["total_stars"] = stats.get("total_stars", 0) + amount
     stats.setdefault("donations", []).append(
@@ -165,12 +171,12 @@ def save_donation(user_id: int, username: str, amount: int) -> int:
     return entry["total"]
 
 
-def get_user_total(user_id: int) -> dict | None:
+def _get_user_total_json(user_id: int) -> dict | None:
     stats = load_stats()
     return stats.get("users", {}).get(str(user_id))
 
 
-def get_top_supporters(limit: int = 5) -> list[tuple[str, int]]:
+def _get_top_supporters_json(limit: int = 5) -> list[tuple[str, int]]:
     stats = load_stats()
     users = stats.get("users", {})
     items = [(data.get("username") or "Аноним", data.get("total", 0)) for data in users.values()]
@@ -178,8 +184,184 @@ def get_top_supporters(limit: int = 5) -> list[tuple[str, int]]:
     return items[:limit]
 
 
-def get_total_stars() -> int:
+def _get_total_stars_json() -> int:
     return load_stats().get("total_stars", 0)
+
+
+async def _pg_get_pool():
+    global _pg_pool
+    if asyncpg is None:
+        raise RuntimeError("asyncpg is not installed")
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is not set")
+    if _pg_pool is not None:
+        return _pg_pool
+    _pg_pool = await asyncpg.create_pool(
+        dsn=DATABASE_URL,
+        min_size=1,
+        max_size=5,
+        command_timeout=10,
+    )
+    return _pg_pool
+
+
+async def _pg_ensure_schema() -> None:
+    pool = await _pg_get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS donation_payments (
+              id BIGSERIAL PRIMARY KEY,
+              telegram_user_id BIGINT NOT NULL,
+              username TEXT NOT NULL DEFAULT '',
+              amount INTEGER NOT NULL CHECK (amount > 0),
+              paid_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            CREATE INDEX IF NOT EXISTS donation_payments_user_idx
+              ON donation_payments (telegram_user_id);
+            CREATE INDEX IF NOT EXISTS donation_payments_paid_at_idx
+              ON donation_payments (paid_at DESC);
+            """
+        )
+
+
+async def save_donation(user_id: int, username: str, amount: int) -> int:
+    """Сохраняет донат в Supabase и возвращает суммарное количество звёзд пользователя."""
+    try:
+        await _pg_ensure_schema()
+        pool = await _pg_get_pool()
+        uid = int(user_id)
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO donation_payments (telegram_user_id, username, amount, paid_at)
+                VALUES ($1, $2, $3, NOW())
+                """,
+                uid,
+                str(username or ""),
+                int(amount),
+            )
+            row = await conn.fetchrow(
+                """
+                SELECT COALESCE(SUM(amount), 0)::BIGINT AS total
+                FROM donation_payments
+                WHERE telegram_user_id=$1
+                """,
+                uid,
+            )
+        return int(row["total"] if row else 0)
+    except Exception as exc:
+        logger.warning("Supabase save failed, using local stats fallback: %s", exc)
+        return _save_donation_json(user_id, username, amount)
+
+
+async def get_user_total(user_id: int) -> dict | None:
+    try:
+        await _pg_ensure_schema()
+        pool = await _pg_get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT
+                  COALESCE(MAX(username), '') AS username,
+                  COALESCE(SUM(amount), 0)::BIGINT AS total,
+                  COUNT(*)::BIGINT AS count
+                FROM donation_payments
+                WHERE telegram_user_id=$1
+                """,
+                int(user_id),
+            )
+        if not row or int(row["count"] or 0) <= 0:
+            return None
+        return {
+            "username": str(row["username"] or ""),
+            "total": int(row["total"] or 0),
+            "count": int(row["count"] or 0),
+        }
+    except Exception as exc:
+        logger.warning("Supabase user stats failed, using local stats fallback: %s", exc)
+        return _get_user_total_json(user_id)
+
+
+async def get_top_supporters(limit: int = 5) -> list[tuple[str, int]]:
+    try:
+        await _pg_ensure_schema()
+        pool = await _pg_get_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT
+                  COALESCE(NULLIF(MAX(username), ''), 'Аноним') AS username,
+                  COALESCE(SUM(amount), 0)::BIGINT AS total
+                FROM donation_payments
+                GROUP BY telegram_user_id
+                ORDER BY total DESC
+                LIMIT $1
+                """,
+                int(limit),
+            )
+        return [(str(row["username"] or "Аноним"), int(row["total"] or 0)) for row in rows]
+    except Exception as exc:
+        logger.warning("Supabase top stats failed, using local stats fallback: %s", exc)
+        return _get_top_supporters_json(limit)
+
+
+async def get_total_stars() -> int:
+    try:
+        await _pg_ensure_schema()
+        pool = await _pg_get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT COALESCE(SUM(amount), 0)::BIGINT AS total FROM donation_payments")
+        return int(row["total"] if row else 0)
+    except Exception as exc:
+        logger.warning("Supabase total stats failed, using local stats fallback: %s", exc)
+        return _get_total_stars_json()
+
+
+async def get_stats_summary() -> dict:
+    try:
+        await _pg_ensure_schema()
+        pool = await _pg_get_pool()
+        async with pool.acquire() as conn:
+            total_row = await conn.fetchrow(
+                """
+                SELECT
+                  COALESCE(SUM(amount), 0)::BIGINT AS total_stars,
+                  COUNT(*)::BIGINT AS donation_count,
+                  COUNT(DISTINCT telegram_user_id)::BIGINT AS user_count
+                FROM donation_payments
+                """
+            )
+            latest_rows = await conn.fetch(
+                """
+                SELECT username, amount, paid_at
+                FROM donation_payments
+                ORDER BY paid_at DESC
+                LIMIT 5
+                """
+            )
+        return {
+            "total_stars": int(total_row["total_stars"] or 0),
+            "donation_count": int(total_row["donation_count"] or 0),
+            "user_count": int(total_row["user_count"] or 0),
+            "donations": [
+                {
+                    "username": str(row["username"] or "анонимно"),
+                    "amount": int(row["amount"] or 0),
+                    "date": str(row["paid_at"] or ""),
+                }
+                for row in latest_rows
+            ],
+        }
+    except Exception as exc:
+        logger.warning("Supabase summary failed, using local stats fallback: %s", exc)
+        stats = load_stats()
+        return {
+            "total_stars": int(stats.get("total_stars", 0) or 0),
+            "donation_count": len(stats.get("donations", []) or []),
+            "user_count": len(stats.get("users", {}) or {}),
+            "donations": list(reversed((stats.get("donations", []) or [])[-5:])),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -215,8 +397,8 @@ def level_progress_text(total: int) -> str:
     return f"Уровень: {current_name}\n{bar}  максимальный уровень достигнут!"
 
 
-def goal_progress_text() -> str:
-    total = get_total_stars()
+async def goal_progress_text() -> str:
+    total = await get_total_stars()
     ratio = total / GOAL_STARS if GOAL_STARS > 0 else 0
     bar = build_progress_bar(ratio)
     return f"🎯 Общая цель поддержки: {bar} {total}/{GOAL_STARS} ⭐"
@@ -276,7 +458,7 @@ def invoice_kb(amount: int) -> InlineKeyboardMarkup:
 # ---------------------------------------------------------------------------
 
 
-def welcome_text(first_name: str) -> str:
+async def welcome_text(first_name: str) -> str:
     return (
         f"👋 Привет, {first_name}!\n\n"
         f"Это бот для поддержки {AUTHOR_NAME}.\n"
@@ -284,7 +466,7 @@ def welcome_text(first_name: str) -> str:
         "жмите кнопку ниже 👇\n\n"
         "Оплата через <b>Telegram Stars</b> ⭐ — встроенную валюту Telegram. "
         "Карты и сторонние сайты не нужны, всё происходит прямо внутри Telegram.\n\n"
-        f"{goal_progress_text()}"
+        f"{await goal_progress_text()}"
     )
 
 
@@ -302,8 +484,8 @@ ABOUT_TEXT = (
 )
 
 
-def profile_text(user_id: int) -> str:
-    user = get_user_total(user_id)
+async def profile_text(user_id: int) -> str:
+    user = await get_user_total(user_id)
     if not user:
         return (
             "👤 <b>Ваш профиль</b>\n\n"
@@ -321,8 +503,8 @@ def profile_text(user_id: int) -> str:
     )
 
 
-def top_text() -> str:
-    top = get_top_supporters(5)
+async def top_text() -> str:
+    top = await get_top_supporters(5)
     if not top:
         return "🏆 <b>Топ поддержавших</b>\n\nПока никто не поддержал автора. Будьте первым! ⭐"
 
@@ -417,7 +599,7 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
     await delete_message_safe(message.bot, message.chat.id, old_invoice_id)
     await delete_user_message(message)
 
-    await show_main_view(message.bot, message.chat.id, state, welcome_text(message.from_user.first_name), main_menu_kb())
+    await show_main_view(message.bot, message.chat.id, state, await welcome_text(message.from_user.first_name), main_menu_kb())
 
 
 @router.message(Command("help"))
@@ -436,13 +618,13 @@ async def cmd_help(message: Message) -> None:
 @router.message(Command("me"))
 async def cmd_me(message: Message, state: FSMContext) -> None:
     await delete_user_message(message)
-    await show_main_view(message.bot, message.chat.id, state, profile_text(message.from_user.id), back_kb())
+    await show_main_view(message.bot, message.chat.id, state, await profile_text(message.from_user.id), back_kb())
 
 
 @router.message(Command("top"))
 async def cmd_top(message: Message, state: FSMContext) -> None:
     await delete_user_message(message)
-    await show_main_view(message.bot, message.chat.id, state, top_text(), back_kb())
+    await show_main_view(message.bot, message.chat.id, state, await top_text(), back_kb())
 
 
 @router.message(Command("stats"))
@@ -450,20 +632,20 @@ async def cmd_stats(message: Message) -> None:
     if ADMIN_ID and message.from_user.id != ADMIN_ID:
         return
 
-    stats = load_stats()
+    stats = await get_stats_summary()
     total = stats.get("total_stars", 0)
     donations = stats.get("donations", [])
 
     text = (
         f"📊 <b>Статистика поддержки</b>\n\n"
         f"Всего получено: {total} ⭐\n"
-        f"Количество донатов: {len(donations)}\n"
-        f"Уникальных пользователей: {len(stats.get('users', {}))}"
+        f"Количество донатов: {stats.get('donation_count', 0)}\n"
+        f"Уникальных пользователей: {stats.get('user_count', 0)}"
     )
 
     if donations:
         text += "\n\nПоследние донаты:\n"
-        for d in reversed(donations[-5:]):
+        for d in donations:
             uname = d.get("username") or "анонимно"
             text += f"• @{uname} — {d['amount']} ⭐\n"
 
@@ -474,7 +656,7 @@ async def cmd_stats(message: Message) -> None:
 async def cb_back_to_main(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(None)
     await show_main_view(
-        callback.bot, callback.message.chat.id, state, welcome_text(callback.from_user.first_name), main_menu_kb()
+        callback.bot, callback.message.chat.id, state, await welcome_text(callback.from_user.first_name), main_menu_kb()
     )
     await callback.answer()
 
@@ -487,13 +669,13 @@ async def cb_about(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "profile")
 async def cb_profile(callback: CallbackQuery, state: FSMContext) -> None:
-    await show_main_view(callback.bot, callback.message.chat.id, state, profile_text(callback.from_user.id), back_kb())
+    await show_main_view(callback.bot, callback.message.chat.id, state, await profile_text(callback.from_user.id), back_kb())
     await callback.answer()
 
 
 @router.callback_query(F.data == "top")
 async def cb_top(callback: CallbackQuery, state: FSMContext) -> None:
-    await show_main_view(callback.bot, callback.message.chat.id, state, top_text(), back_kb())
+    await show_main_view(callback.bot, callback.message.chat.id, state, await top_text(), back_kb())
     await callback.answer()
 
 
@@ -601,7 +783,7 @@ async def process_successful_payment(message: Message, state: FSMContext) -> Non
     amount = payment.total_amount  # для XTR это и есть количество звёзд
     user = message.from_user
 
-    total = save_donation(user.id, user.username or user.full_name, amount)
+    total = await save_donation(user.id, user.username or user.full_name, amount)
 
     # подчищаем чат: счёт на оплату и служебное сообщение об успешной оплате
     await cleanup_invoice(message.bot, message.chat.id, state)
@@ -672,6 +854,12 @@ async def main() -> None:
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
 
+    try:
+        await _pg_ensure_schema()
+        logger.info("Supabase: connected")
+    except Exception as exc:
+        logger.warning("Supabase: not connected (%s). Local stats fallback is enabled.", exc)
+
     # Запускаем HTTP-сервер для health-check (Render требует открытый порт)
     server_runner = await start_health_server()
 
@@ -711,6 +899,13 @@ async def main() -> None:
         SHUTDOWN_EVENT.set()
         try:
             await server_runner.cleanup()
+        except Exception:
+            pass
+        try:
+            global _pg_pool
+            if _pg_pool is not None:
+                await _pg_pool.close()
+                _pg_pool = None
         except Exception:
             pass
         await bot.session.close()
